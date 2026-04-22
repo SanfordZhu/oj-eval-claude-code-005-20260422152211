@@ -76,7 +76,69 @@ bool QoiEncode(uint32_t width, uint32_t height, uint8_t channels, uint8_t colors
         b = QoiReadU8();
         if (channels == 4) a = QoiReadU8();
 
-        // TODO
+        // Check for run length encoding
+        if (r == pre_r && g == pre_g && b == pre_b && (channels == 3 || a == pre_a)) {
+            run++;
+            if (run == 62) {
+                QoiWriteU8(QOI_OP_RUN_TAG | (run - 1));
+                run = 0;
+            }
+        } else {
+            // Flush any pending run
+            if (run > 0) {
+                QoiWriteU8(QOI_OP_RUN_TAG | (run - 1));
+                run = 0;
+            }
+
+            // Check if pixel is in history
+            int index = QoiColorHash(r, g, b, a);
+            if (history[index][0] == r && history[index][1] == g &&
+                history[index][2] == b && (channels == 3 || history[index][3] == a)) {
+                QoiWriteU8(QOI_OP_INDEX_TAG | index);
+            } else {
+                // Store in history
+                history[index][0] = r;
+                history[index][1] = g;
+                history[index][2] = b;
+                history[index][3] = a;
+
+                // Calculate differences
+                int8_t dr = r - pre_r;
+                int8_t dg = g - pre_g;
+                int8_t db = b - pre_b;
+                int8_t da = a - pre_a;
+
+                // Check if we can use DIFF
+                if ((channels == 3 || da == 0) && dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1) {
+                    QoiWriteU8(QOI_OP_DIFF_TAG | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2));
+                } else if (channels == 3 || da == 0) {
+                    // Try LUMA
+                    int8_t dg_prime = dg;
+                    int8_t dr_dg = dr - dg_prime;
+                    int8_t db_dg = db - dg_prime;
+
+                    if (dg_prime >= -32 && dg_prime <= 31 &&
+                        dr_dg >= -8 && dr_dg <= 7 &&
+                        db_dg >= -8 && db_dg <= 7) {
+                        QoiWriteU8(QOI_OP_LUMA_TAG | (dg_prime + 32));
+                        QoiWriteU8(((dr_dg + 8) << 4) | (db_dg + 8));
+                    } else {
+                        // Use RGB
+                        QoiWriteU8(QOI_OP_RGB_TAG);
+                        QoiWriteU8(r);
+                        QoiWriteU8(g);
+                        QoiWriteU8(b);
+                    }
+                } else {
+                    // Use RGBA
+                    QoiWriteU8(QOI_OP_RGBA_TAG);
+                    QoiWriteU8(r);
+                    QoiWriteU8(g);
+                    QoiWriteU8(b);
+                    QoiWriteU8(a);
+                }
+            }
+        }
 
         pre_r = r;
         pre_g = g;
@@ -119,15 +181,73 @@ bool QoiDecode(uint32_t &width, uint32_t &height, uint8_t &channels, uint8_t &co
 
     uint8_t r, g, b, a;
     a = 255u;
+    uint8_t pre_r = 0u;
+    uint8_t pre_g = 0u;
+    uint8_t pre_b = 0u;
+    uint8_t pre_a = 255u;
 
     for (int i = 0; i < px_num; ++i) {
+        if (run > 0) {
+            run--;
+        } else {
+            uint8_t b1 = QoiReadU8();
 
-        // TODO
+            if (b1 == QOI_OP_RGB_TAG) {
+                r = QoiReadU8();
+                g = QoiReadU8();
+                b = QoiReadU8();
+            } else if (b1 == QOI_OP_RGBA_TAG) {
+                r = QoiReadU8();
+                g = QoiReadU8();
+                b = QoiReadU8();
+                a = QoiReadU8();
+            } else if ((b1 & QOI_MASK_2) == QOI_OP_INDEX_TAG) {
+                int index = b1 & ~QOI_MASK_2;
+                r = history[index][0];
+                g = history[index][1];
+                b = history[index][2];
+                if (channels == 4) a = history[index][3];
+            } else if ((b1 & QOI_MASK_2) == QOI_OP_DIFF_TAG) {
+                int8_t dr = ((b1 >> 4) & 0x03) - 2;
+                int8_t dg = ((b1 >> 2) & 0x03) - 2;
+                int8_t db = (b1 & 0x03) - 2;
+
+                r = pre_r + dr;
+                g = pre_g + dg;
+                b = pre_b + db;
+            } else if ((b1 & QOI_MASK_2) == QOI_OP_LUMA_TAG) {
+                int8_t dg = (b1 & 0x3f) - 32;
+                uint8_t b2 = QoiReadU8();
+                int8_t dr_dg = ((b2 >> 4) & 0x0f) - 8;
+                int8_t db_dg = (b2 & 0x0f) - 8;
+
+                int8_t dr = dr_dg + dg;
+                int8_t db = db_dg + dg;
+
+                r = pre_r + dr;
+                g = pre_g + dg;
+                b = pre_b + db;
+            } else if ((b1 & QOI_MASK_2) == QOI_OP_RUN_TAG) {
+                run = (b1 & 0x3f) + 1;
+            }
+
+            // Update history
+            int index = QoiColorHash(r, g, b, a);
+            history[index][0] = r;
+            history[index][1] = g;
+            history[index][2] = b;
+            history[index][3] = a;
+        }
 
         QoiWriteU8(r);
         QoiWriteU8(g);
         QoiWriteU8(b);
         if (channels == 4) QoiWriteU8(a);
+
+        pre_r = r;
+        pre_g = g;
+        pre_b = b;
+        pre_a = a;
     }
 
     bool valid = true;
